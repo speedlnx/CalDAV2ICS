@@ -14,18 +14,34 @@ use Sabre\DAV\Xml\Property\ResourceType;
 use Sabre\HTTP\ClientException as HttpClientException;
 use Sabre\HTTP\ClientHttpException;
 use Sabre\HTTP\Request as HttpRequest;
+use Sabre\HTTP\ResponseInterface;
 use Sabre\Uri;
+use Sabre\Xml\Service as XmlService;
 use Throwable;
 
 /**
  * CalDAV client built on sabre/dav supporting RFC 4791 calendar discovery,
- * connection testing, and VEVENT retrieval via REPORT calendar-query / GET fallback.
+ * same-host redirect handling, connection testing, and VEVENT retrieval.
  */
 final class CaldavClient implements CaldavClientInterface
 {
     private const CALDAV_NS = 'urn:ietf:params:xml:ns:caldav';
     private const CONNECT_TIMEOUT = 10;
     private const REQUEST_TIMEOUT = 30;
+    private const MAX_REDIRECTS = 3;
+
+    /** @var (callable(DavClient, HttpRequest): ResponseInterface)|null */
+    private $httpSender;
+
+    private ?string $lastHttpErrorUrl = null;
+
+    /**
+     * @param (callable(DavClient, HttpRequest): ResponseInterface)|null $httpSender
+     */
+    public function __construct(?callable $httpSender = null)
+    {
+        $this->httpSender = $httpSender;
+    }
 
     public function testConnection(
         string $url,
@@ -33,6 +49,8 @@ final class CaldavClient implements CaldavClientInterface
         string $password,
         string $collection = ''
     ): CaldavTestResult {
+        $this->lastHttpErrorUrl = null;
+
         try {
             $resolved = $this->resolveCalendar($url, $username, $password, $collection);
 
@@ -87,6 +105,8 @@ final class CaldavClient implements CaldavClientInterface
         string $password,
         string $collection = ''
     ): array {
+        $this->lastHttpErrorUrl = null;
+
         try {
             $resolved = $this->resolveCalendar($url, $username, $password, $collection);
             if ($resolved['status'] !== 'ok') {
@@ -113,24 +133,31 @@ final class CaldavClient implements CaldavClientInterface
         $cleanUrl = trim($url);
         $cleanCollection = trim($collection);
 
-        // 1. If a collection slug is provided, try direct candidate URLs first.
+        // 1. Try direct candidate URLs first (including collection suffix & trailing slash variants).
         $candidates = [];
         if ($cleanCollection !== '') {
             $path = (string) (parse_url($cleanUrl, PHP_URL_PATH) ?? '');
             $trimmedPath = trim($path, '/');
-            $lastSegment = $trimmedPath !== '' ? basename($trimmedPath) : '';
+            $lastSegment = $trimmedPath !== '' ? rawurldecode(basename($trimmedPath)) : '';
 
             if (strcasecmp($lastSegment, $cleanCollection) === 0) {
                 $candidates[] = $cleanUrl;
             } else {
-                $encodedSegments = array_map('rawurlencode', array_filter(explode('/', trim($cleanCollection, '/')), static fn (string $s): bool => $s !== ''));
+                $encodedSegments = array_map(
+                    'rawurlencode',
+                    array_filter(explode('/', trim($cleanCollection, '/')), static fn (string $s): bool => $s !== '')
+                );
                 if ($encodedSegments !== []) {
                     $candidates[] = rtrim($cleanUrl, '/') . '/' . implode('/', $encodedSegments) . '/';
+                    $candidates[] = rtrim($cleanUrl, '/') . '/' . implode('/', $encodedSegments);
                 }
                 $candidates[] = $cleanUrl;
             }
         } else {
             $candidates[] = $cleanUrl;
+            if (!str_ends_with($cleanUrl, '/')) {
+                $candidates[] = $cleanUrl . '/';
+            }
         }
 
         foreach (array_unique($candidates) as $candidateUrl) {
@@ -138,7 +165,7 @@ final class CaldavClient implements CaldavClientInterface
             if ($info !== null && $info['is_calendar']) {
                 return [
                     'status' => 'ok',
-                    'url' => $candidateUrl,
+                    'url' => $info['resolved_url'],
                     'name' => $info['displayname'] !== '' ? $info['displayname'] : ($cleanCollection !== '' ? $cleanCollection : 'Calendario'),
                     'message' => 'OK',
                     'calendars' => [],
@@ -204,14 +231,14 @@ final class CaldavClient implements CaldavClientInterface
     }
 
     /**
-     * @return array{is_calendar: bool, displayname: string}|null
+     * @return array{is_calendar: bool, displayname: string, resolved_url: string}|null
      */
     private function inspectCalendarResource(string $url, string $username, string $password): ?array
     {
         $client = $this->createDavClient($url, $username, $password);
 
         try {
-            $props = $client->propFind($url, [
+            $result = $this->propFind($client, $url, [
                 '{DAV:}resourcetype',
                 '{DAV:}displayname',
             ], 0);
@@ -221,14 +248,21 @@ final class CaldavClient implements CaldavClientInterface
                 throw $e;
             }
             return null;
+        } catch (Throwable $e) {
+            if ($this->isNetworkOrTlsException($e)) {
+                throw $e;
+            }
+            return null;
         }
 
+        $props = $result['data'];
         $isCalendar = $this->hasCalendarResourceType($props['{DAV:}resourcetype'] ?? null);
         $displayName = is_string($props['{DAV:}displayname'] ?? null) ? trim($props['{DAV:}displayname']) : '';
 
         return [
             'is_calendar' => $isCalendar,
             'displayname' => $displayName,
+            'resolved_url' => $result['finalUrl'],
         ];
     }
 
@@ -246,20 +280,23 @@ final class CaldavClient implements CaldavClientInterface
                 return;
             }
             $seenUrls[$normalized] = true;
+            $path = trim((string) (parse_url($normalized, PHP_URL_PATH) ?? ''), '/');
+            $fallbackName = $path !== '' ? rawurldecode(basename($path)) : 'Calendario';
             $calendars[] = [
-                'name' => $name !== '' ? $name : basename(trim((string) parse_url($normalized, PHP_URL_PATH), '/')),
+                'name' => $name !== '' ? $name : $fallbackName,
                 'url' => $normalized,
             ];
         };
 
         $client = $this->createDavClient($baseUrl, $username, $password);
 
-        // First try Depth 1 directly on the supplied URL (in case it is already a calendar-home-set).
+        // 1. Try Depth 1 directly on the supplied URL (in case it is already a calendar-home-set).
         try {
-            $children = $client->propFind($baseUrl, ['{DAV:}resourcetype', '{DAV:}displayname'], 1);
-            foreach ($children as $href => $props) {
+            $childrenResult = $this->propFind($client, $baseUrl, ['{DAV:}resourcetype', '{DAV:}displayname'], 1);
+            $effectiveBase = $childrenResult['finalUrl'];
+            foreach ($childrenResult['data'] as $href => $props) {
                 if ($this->hasCalendarResourceType($props['{DAV:}resourcetype'] ?? null)) {
-                    $abs = Uri\resolve($baseUrl, (string) $href);
+                    $abs = Uri\resolve($effectiveBase, (string) $href);
                     $name = is_string($props['{DAV:}displayname'] ?? null) ? trim($props['{DAV:}displayname']) : '';
                     $addCalendar($abs, $name);
                 }
@@ -268,13 +305,17 @@ final class CaldavClient implements CaldavClientInterface
             if ($e->getHttpStatus() === 401 || $e->getHttpStatus() === 403) {
                 throw $e;
             }
+        } catch (Throwable $e) {
+            if ($this->isNetworkOrTlsException($e)) {
+                throw $e;
+            }
         }
 
         if ($calendars !== []) {
             return $calendars;
         }
 
-        // Try RFC 4791 principal -> calendar-home-set discovery (starting at supplied URL or /.well-known/caldav).
+        // 2. Try RFC 4791 principal -> calendar-home-set discovery (starting at supplied URL, then /.well-known/caldav).
         $probeUrls = [$baseUrl];
         $parts = parse_url($baseUrl);
         if (is_array($parts) && !empty($parts['scheme']) && !empty($parts['host'])) {
@@ -286,37 +327,86 @@ final class CaldavClient implements CaldavClientInterface
         }
 
         foreach ($probeUrls as $probeUrl) {
-            $probeUrl = $this->resolveSameHostRedirect($probeUrl, $username, $password);
             $probeClient = $this->createDavClient($probeUrl, $username, $password);
 
             try {
-                $rootProps = $probeClient->propFind($probeUrl, ['{DAV:}current-user-principal'], 0);
+                $rootRes = $this->propFind($probeClient, $probeUrl, [
+                    '{DAV:}current-user-principal',
+                    '{' . self::CALDAV_NS . '}calendar-home-set',
+                ], 0);
             } catch (ClientHttpException $e) {
                 if ($e->getHttpStatus() === 401 || $e->getHttpStatus() === 403) {
                     throw $e;
                 }
                 continue;
-            }
-
-            $principalHref = $this->extractHrefValue($rootProps['{DAV:}current-user-principal'] ?? null);
-            if ($principalHref === null) {
+            } catch (Throwable $e) {
+                if ($this->isNetworkOrTlsException($e)) {
+                    throw $e;
+                }
                 continue;
             }
 
-            $principalUrl = Uri\resolve($probeUrl, $principalHref);
-            $principalProps = $probeClient->propFind($principalUrl, ['{' . self::CALDAV_NS . '}calendar-home-set'], 0);
-            $homeHref = $this->extractHrefValue($principalProps['{' . self::CALDAV_NS . '}calendar-home-set'] ?? null);
-            if ($homeHref === null) {
-                continue;
+            $effectiveProbeUrl = $rootRes['finalUrl'];
+            $rootProps = $rootRes['data'];
+
+            // Collect calendar-home-set URLs either directly on the probed resource or via current-user-principal.
+            $homeHrefs = $this->extractHrefValues($rootProps['{' . self::CALDAV_NS . '}calendar-home-set'] ?? null);
+            $homeBaseUrl = $effectiveProbeUrl;
+
+            if ($homeHrefs === []) {
+                $principalHrefs = $this->extractHrefValues($rootProps['{DAV:}current-user-principal'] ?? null);
+                foreach ($principalHrefs as $principalHref) {
+                    $principalUrl = Uri\resolve($effectiveProbeUrl, $principalHref);
+                    try {
+                        $principalRes = $this->propFind(
+                            $probeClient,
+                            $principalUrl,
+                            ['{' . self::CALDAV_NS . '}calendar-home-set'],
+                            0
+                        );
+                        $foundHomes = $this->extractHrefValues(
+                            $principalRes['data']['{' . self::CALDAV_NS . '}calendar-home-set'] ?? null
+                        );
+                        if ($foundHomes !== []) {
+                            $homeHrefs = $foundHomes;
+                            $homeBaseUrl = $principalRes['finalUrl'];
+                            break;
+                        }
+                    } catch (ClientHttpException $e) {
+                        if ($e->getHttpStatus() === 401 || $e->getHttpStatus() === 403) {
+                            throw $e;
+                        }
+                    } catch (Throwable $e) {
+                        if ($this->isNetworkOrTlsException($e)) {
+                            throw $e;
+                        }
+                    }
+                }
             }
 
-            $homeUrl = Uri\resolve($principalUrl, $homeHref);
-            $homeChildren = $probeClient->propFind($homeUrl, ['{DAV:}resourcetype', '{DAV:}displayname'], 1);
-            foreach ($homeChildren as $href => $props) {
-                if ($this->hasCalendarResourceType($props['{DAV:}resourcetype'] ?? null)) {
-                    $abs = Uri\resolve($homeUrl, (string) $href);
-                    $name = is_string($props['{DAV:}displayname'] ?? null) ? trim($props['{DAV:}displayname']) : '';
-                    $addCalendar($abs, $name);
+            foreach ($homeHrefs as $homeHref) {
+                $homeUrl = Uri\resolve($homeBaseUrl, $homeHref);
+                try {
+                    $homeRes = $this->propFind($probeClient, $homeUrl, ['{DAV:}resourcetype', '{DAV:}displayname'], 1);
+                } catch (ClientHttpException $e) {
+                    if ($e->getHttpStatus() === 401 || $e->getHttpStatus() === 403) {
+                        throw $e;
+                    }
+                    continue;
+                } catch (Throwable $e) {
+                    if ($this->isNetworkOrTlsException($e)) {
+                        throw $e;
+                    }
+                    continue;
+                }
+
+                $effectiveHomeUrl = $homeRes['finalUrl'];
+                foreach ($homeRes['data'] as $href => $props) {
+                    if ($this->hasCalendarResourceType($props['{DAV:}resourcetype'] ?? null)) {
+                        $abs = Uri\resolve($effectiveHomeUrl, (string) $href);
+                        $name = is_string($props['{DAV:}displayname'] ?? null) ? trim($props['{DAV:}displayname']) : '';
+                        $addCalendar($abs, $name);
+                    }
                 }
             }
 
@@ -350,17 +440,32 @@ final class CaldavClient implements CaldavClientInterface
 </c:calendar-query>
 XML;
 
-        $response = $client->send(new HttpRequest('REPORT', $calendarUrl, [
+        $sent = $this->sendWithSameHostRedirects($client, new HttpRequest('REPORT', $calendarUrl, [
             'Depth' => '1',
             'Content-Type' => 'application/xml; charset=utf-8',
             'Accept' => 'application/xml, text/xml',
         ], $reportBody));
 
+        $response = $sent['response'];
+        $effectiveUrl = $sent['finalUrl'];
         $status = (int) $response->getStatus();
+
+        if ($status === 404 && !str_ends_with($effectiveUrl, '/')) {
+            $sent = $this->sendWithSameHostRedirects($client, new HttpRequest('REPORT', $effectiveUrl . '/', [
+                'Depth' => '1',
+                'Content-Type' => 'application/xml; charset=utf-8',
+                'Accept' => 'application/xml, text/xml',
+            ], $reportBody));
+            $response = $sent['response'];
+            $effectiveUrl = $sent['finalUrl'];
+            $status = (int) $response->getStatus();
+        }
+
         if ($status >= 400) {
             if ($status === 405 || $status === 501) {
-                return $this->fetchEventsViaPropFindFallback($client, $calendarUrl);
+                return $this->fetchEventsViaPropFindFallback($client, $effectiveUrl);
             }
+            $this->lastHttpErrorUrl = $effectiveUrl;
             throw new ClientHttpException($response);
         }
 
@@ -371,7 +476,7 @@ XML;
             // Some servers omit calendar-data in REPORT and return hrefs only.
             $hrefs = $this->extractIcsHrefsFromXml($body);
             if ($hrefs !== []) {
-                return $this->fetchByHrefs($client, $calendarUrl, $hrefs);
+                return $this->fetchByHrefs($client, $effectiveUrl, $hrefs);
             }
         }
 
@@ -383,9 +488,11 @@ XML;
      */
     private function fetchEventsViaPropFindFallback(DavClient $client, string $calendarUrl): array
     {
-        $items = $client->propFind($calendarUrl, ['{DAV:}getetag', '{DAV:}getcontenttype'], 1);
+        $propResult = $this->propFind($client, $calendarUrl, ['{DAV:}getetag', '{DAV:}getcontenttype'], 1);
+        $items = $propResult['data'];
+        $effectiveUrl = $propResult['finalUrl'];
         $hrefs = [];
-        $basePath = rtrim((string) (parse_url($calendarUrl, PHP_URL_PATH) ?? ''), '/');
+        $basePath = rtrim((string) (parse_url($effectiveUrl, PHP_URL_PATH) ?? ''), '/');
 
         foreach ($items as $href => $props) {
             $hrefStr = (string) $href;
@@ -399,7 +506,7 @@ XML;
             }
         }
 
-        return $this->fetchByHrefs($client, $calendarUrl, $hrefs);
+        return $this->fetchByHrefs($client, $effectiveUrl, $hrefs);
     }
 
     /**
@@ -411,9 +518,10 @@ XML;
         $events = [];
         foreach ($hrefs as $href) {
             $absUrl = Uri\resolve($calendarUrl, $href);
-            $res = $client->send(new HttpRequest('GET', $absUrl, [
+            $sent = $this->sendWithSameHostRedirects($client, new HttpRequest('GET', $absUrl, [
                 'Accept' => 'text/calendar, */*;q=0.8',
             ]));
+            $res = $sent['response'];
             $status = (int) $res->getStatus();
             if ($status >= 200 && $status < 300) {
                 $payload = $res->getBodyAsString();
@@ -423,6 +531,163 @@ XML;
             }
         }
         return $events;
+    }
+
+    /**
+     * Executes a WebDAV PROPFIND with same-host redirect support and returns parsed 200 properties.
+     *
+     * @param list<string> $properties
+     * @return array{data: array<string, mixed>, finalUrl: string}
+     */
+    private function propFind(DavClient $client, string $url, array $properties, int $depth = 0): array
+    {
+        $dom = new DOMDocument('1.0', 'UTF-8');
+        $dom->formatOutput = true;
+        $root = $dom->createElementNS('DAV:', 'd:propfind');
+        $prop = $dom->createElement('d:prop');
+
+        foreach ($properties as $property) {
+            [$namespace, $elementName] = XmlService::parseClarkNotation($property);
+            if ($namespace === 'DAV:') {
+                $element = $dom->createElement('d:' . $elementName);
+            } else {
+                $element = $dom->createElementNS($namespace, 'x:' . $elementName);
+            }
+            $prop->appendChild($element);
+        }
+
+        $dom->appendChild($root)->appendChild($prop);
+        $body = (string) $dom->saveXML();
+
+        $sent = $this->sendWithSameHostRedirects($client, new HttpRequest('PROPFIND', $url, [
+            'Depth' => (string) $depth,
+            'Content-Type' => 'application/xml; charset=utf-8',
+            'Accept' => 'application/xml, text/xml',
+        ], $body));
+
+        $response = $sent['response'];
+        $finalUrl = $sent['finalUrl'];
+        $status = (int) $response->getStatus();
+
+        if ($status >= 400) {
+            $this->lastHttpErrorUrl = $finalUrl;
+            throw new ClientHttpException($response);
+        }
+
+        $responseBody = $response->getBodyAsString();
+        if ($status !== 207 && !str_contains($responseBody, 'multistatus')) {
+            throw new RuntimeException(sprintf('Risposta non WebDAV/CalDAV (HTTP %d).', $status));
+        }
+
+        $parsed = $client->parseMultiStatus($responseBody);
+
+        if ($depth === 0) {
+            if (count($parsed) === 1) {
+                $first = reset($parsed);
+                return [
+                    'data' => is_array($first) && isset($first[200]) && is_array($first[200]) ? $first[200] : [],
+                    'finalUrl' => $finalUrl,
+                ];
+            }
+
+            $targetPath = rawurldecode(trim((string) (parse_url($finalUrl, PHP_URL_PATH) ?? ''), '/'));
+            foreach ($parsed as $href => $statusList) {
+                $hrefPath = rawurldecode(trim((string) (parse_url((string) $href, PHP_URL_PATH) ?? ''), '/'));
+                if ($hrefPath === $targetPath) {
+                    return [
+                        'data' => is_array($statusList) && isset($statusList[200]) && is_array($statusList[200]) ? $statusList[200] : [],
+                        'finalUrl' => $finalUrl,
+                    ];
+                }
+            }
+
+            return ['data' => [], 'finalUrl' => $finalUrl];
+        }
+
+        $result = [];
+        foreach ($parsed as $href => $statusList) {
+            $result[(string) $href] = isset($statusList[200]) && is_array($statusList[200]) ? $statusList[200] : [];
+        }
+
+        return [
+            'data' => $result,
+            'finalUrl' => $finalUrl,
+        ];
+    }
+
+    /**
+     * Sends an HTTP request and follows 301/302/307/308 redirects only on the same host
+     * without downgrading HTTPS to HTTP.
+     *
+     * @return array{response: ResponseInterface, finalUrl: string}
+     */
+    private function sendWithSameHostRedirects(DavClient $client, HttpRequest $request): array
+    {
+        $currentRequest = $request;
+        $currentUrl = (string) $request->getUrl();
+
+        for ($hop = 0; $hop <= self::MAX_REDIRECTS; $hop++) {
+            $response = $this->dispatchHttp($client, $currentRequest);
+            $status = (int) $response->getStatus();
+
+            if (!in_array($status, [301, 302, 307, 308], true)) {
+                return ['response' => $response, 'finalUrl' => $currentUrl];
+            }
+
+            $location = $response->getHeader('Location');
+            if (!is_string($location) || trim($location) === '') {
+                return ['response' => $response, 'finalUrl' => $currentUrl];
+            }
+
+            $targetUrl = Uri\resolve($currentUrl, trim($location));
+            if (!$this->isSafeSameHostRedirect($currentUrl, $targetUrl)) {
+                return ['response' => $response, 'finalUrl' => $currentUrl];
+            }
+
+            $currentUrl = $targetUrl;
+            $currentRequest = new HttpRequest(
+                $currentRequest->getMethod(),
+                $currentUrl,
+                $currentRequest->getHeaders(),
+                $currentRequest->getBodyAsString()
+            );
+        }
+
+        return ['response' => $response, 'finalUrl' => $currentUrl];
+    }
+
+    private function dispatchHttp(DavClient $client, HttpRequest $request): ResponseInterface
+    {
+        if ($this->httpSender !== null) {
+            return ($this->httpSender)($client, $request);
+        }
+        return $client->send($request);
+    }
+
+    private function isSafeSameHostRedirect(string $fromUrl, string $toUrl): bool
+    {
+        $fromParts = parse_url($fromUrl);
+        $toParts = parse_url($toUrl);
+        if (!is_array($fromParts) || !is_array($toParts)) {
+            return false;
+        }
+
+        $fromHost = strtolower((string) ($fromParts['host'] ?? ''));
+        $toHost = strtolower((string) ($toParts['host'] ?? ''));
+        if ($fromHost === '' || $fromHost !== $toHost) {
+            return false;
+        }
+
+        $fromScheme = strtolower((string) ($fromParts['scheme'] ?? ''));
+        $toScheme = strtolower((string) ($toParts['scheme'] ?? ''));
+        if ($fromScheme === 'https' && $toScheme !== 'https') {
+            return false;
+        }
+
+        $fromPort = (int) ($fromParts['port'] ?? ($fromScheme === 'https' ? 443 : 80));
+        $toPort = (int) ($toParts['port'] ?? ($toScheme === 'https' ? 443 : 80));
+
+        return $fromPort === $toPort;
     }
 
     /**
@@ -494,33 +759,6 @@ XML;
         return $loaded ? $dom : null;
     }
 
-    private function resolveSameHostRedirect(string $url, string $username, string $password): string
-    {
-        $client = $this->createDavClient($url, $username, $password);
-        try {
-            $res = $client->send(new HttpRequest('PROPFIND', $url, [
-                'Depth' => '0',
-                'Content-Type' => 'application/xml',
-            ], '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>'));
-
-            $status = (int) $res->getStatus();
-            if ($status >= 300 && $status < 400) {
-                $loc = $res->getHeader('Location');
-                if (is_string($loc) && $loc !== '') {
-                    $resolved = Uri\resolve($url, $loc);
-                    $origHost = strtolower((string) parse_url($url, PHP_URL_HOST));
-                    $newHost = strtolower((string) parse_url($resolved, PHP_URL_HOST));
-                    if ($origHost !== '' && $origHost === $newHost) {
-                        return $resolved;
-                    }
-                }
-            }
-        } catch (Throwable) {
-            // Ignore probe errors here; main discovery loop will handle.
-        }
-        return $url;
-    }
-
     private function createDavClient(string $baseUri, string $username, string $password): DavClient
     {
         $client = new DavClient([
@@ -530,6 +768,10 @@ XML;
             'authType' => DavClient::AUTH_BASIC | DavClient::AUTH_DIGEST,
             'encoding' => DavClient::ENCODING_ALL,
         ]);
+
+        // Map principal and calendar-home-set properties so Sabre parses nested {DAV:}href cleanly.
+        $client->xml->elementMap['{DAV:}current-user-principal'] = Href::class;
+        $client->xml->elementMap['{' . self::CALDAV_NS . '}calendar-home-set'] = Href::class;
 
         $client->addCurlSetting(CURLOPT_CONNECTTIMEOUT, self::CONNECT_TIMEOUT);
         $client->addCurlSetting(CURLOPT_TIMEOUT, self::REQUEST_TIMEOUT);
@@ -551,33 +793,77 @@ XML;
         return false;
     }
 
-    private function extractHrefValue(mixed $value): ?string
+    /**
+     * Extracts {DAV:}href values from either Sabre's Href object or raw XML node arrays.
+     *
+     * @return list<string>
+     */
+    private function extractHrefValues(mixed $value): array
     {
         if ($value instanceof Href) {
-            return $value->getHref();
-        }
-        if (is_string($value) && trim($value) !== '') {
-            return trim($value);
-        }
-        if (is_array($value)) {
-            foreach ($value as $item) {
-                $found = $this->extractHrefValue($item);
-                if ($found !== null) {
-                    return $found;
+            $hrefs = [];
+            foreach ($value->getHrefs() as $href) {
+                $trimmed = trim((string) $href);
+                if ($trimmed !== '') {
+                    $hrefs[] = $trimmed;
                 }
             }
+            return $hrefs;
         }
-        return null;
+
+        if (is_string($value)) {
+            $trimmed = trim($value);
+            return ($trimmed !== '' && !str_starts_with($trimmed, '{')) ? [$trimmed] : [];
+        }
+
+        if (is_array($value)) {
+            // Raw Sabre\Xml node shape: ['name' => '{DAV:}href', 'value' => '/path/', 'attributes' => []]
+            if (array_key_exists('name', $value) && array_key_exists('value', $value)) {
+                if ($value['name'] === '{DAV:}href' && is_string($value['value'])) {
+                    $trimmed = trim($value['value']);
+                    return $trimmed !== '' ? [$trimmed] : [];
+                }
+                return [];
+            }
+
+            $collected = [];
+            foreach ($value as $item) {
+                foreach ($this->extractHrefValues($item) as $href) {
+                    $collected[] = $href;
+                }
+            }
+            return $collected;
+        }
+
+        return [];
+    }
+
+    private function isNetworkOrTlsException(Throwable $e): bool
+    {
+        if ($e instanceof HttpClientException) {
+            return true;
+        }
+        return str_contains(strtolower($e->getMessage()), 'curl');
     }
 
     private function formatError(Throwable $e, string $username, string $password): string
     {
         if ($e instanceof ClientHttpException) {
             $status = $e->getHttpStatus();
+            if ($status === 404) {
+                $pathHint = '';
+                if ($this->lastHttpErrorUrl !== null) {
+                    $path = (string) (parse_url($this->lastHttpErrorUrl, PHP_URL_PATH) ?? '');
+                    if ($path !== '') {
+                        $pathHint = ' (' . LogSanitizer::sanitize($path, [$username, $password]) . ')';
+                    }
+                }
+                return 'Risorsa CalDAV non trovata (HTTP 404' . $pathHint . '): controlla URL del server e nome della collection.';
+            }
+
             return match (true) {
                 $status === 401 => 'Autenticazione CalDAV fallita (HTTP 401): username o password/app-password non validi.',
                 $status === 403 => 'Accesso negato dal server CalDAV (HTTP 403): verifica i permessi sul calendario.',
-                $status === 404 => 'Risorsa CalDAV non trovata (HTTP 404): controlla URL del server e nome della collection.',
                 $status === 405 || $status === 501 => 'Il server non supporta i metodi CalDAV richiesti (HTTP ' . $status . ').',
                 $status >= 500 => 'Errore interno del server CalDAV remoto (HTTP ' . $status . ').',
                 default => 'Errore HTTP dal server CalDAV (codice ' . $status . ').',
@@ -585,7 +871,7 @@ XML;
         }
 
         $raw = $e->getMessage();
-        if ($e instanceof HttpClientException || str_contains(strtolower($raw), 'curl')) {
+        if ($this->isNetworkOrTlsException($e)) {
             return 'Errore di rete o TLS durante la connessione al server CalDAV: ' . LogSanitizer::sanitize($raw, [$username, $password]);
         }
 
