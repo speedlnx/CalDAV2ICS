@@ -1,0 +1,7 @@
+/vendor/
+/.env
+/storage/ics/*.ics
+/storage/logs/*.log
+/storage/logs/*.lock
+/.phpunit.cache/
+composer.phar

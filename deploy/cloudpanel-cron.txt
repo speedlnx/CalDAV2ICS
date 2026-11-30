@@ -1,0 +1,4 @@
+# CloudPanel -> Sites -> <tuo-dominio> -> Cron Jobs -> Add Cron Job
+#
+# Eseguire come utente del sito (senza root) ogni 15 minuti:
+*/15 * * * * /usr/bin/php /home/<user>/htdocs/<dominio>/bin/sync.php >> /home/<user>/htdocs/<dominio>/storage/logs/cron.log 2>&1
